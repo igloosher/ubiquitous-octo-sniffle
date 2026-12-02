@@ -652,6 +652,11 @@ def main():
     path_to_project = path_to_app / args.project_name
     path_to_python = path_to_app / "env" / "bin" / "python"
     path_to_tmp = path_to_app / "tmp"
+    if path_to_project.is_symlink() or (
+        path_to_project.exists()
+        and (not path_to_project.is_dir() or any(path_to_project.iterdir()))
+    ):
+        raise FileExistsError(f"The Django project directory must be empty: {path_to_project}")
     requirement = django_requirement(django_version)
     python_executable = select_python(python_version, django_version)
     path_to_tmp.mkdir(exist_ok=True)
@@ -682,12 +687,12 @@ def main():
     create_file(path_to_app / "runtime.env", "\n".join(runtime_lines) + "\n")
 
     # create project dir
-    path_to_project.mkdir()
+    path_to_project.mkdir(exist_ok=True)
     logging.info(f"Created Django project directory {appdir}/{args.project_name}")
 
-    # run startproject with dir option
+    # excludes the working directory from the project name's import check
     run_command(
-        [path_to_python, "-m", "django", "startproject", args.project_name, path_to_project],
+        [path_to_python, "-I", "-m", "django", "startproject", args.project_name, path_to_project],
         env=runtime_env,
     )
     logging.info(f"Populated Django project directory {appdir}/{args.project_name}")
