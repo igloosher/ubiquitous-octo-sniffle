@@ -1,4 +1,4 @@
-#! /bin/python3
+#!/bin/python3
 
 import argparse
 import sys
@@ -7,27 +7,29 @@ import os
 import http.client
 import json
 import keyword
+import pathlib
 import re
+import shutil
+import tempfile
 import textwrap
 import secrets
-import string
 import subprocess
 import shlex
 import random
 from urllib.parse import urlparse
 
-API_HOST = os.environ.get("API_URL").strip("https://").strip("http://")
 API_BASE_URI = "/api/v1"
-CMD_ENV = {
-    "PATH": "/usr/sqlite330/bin:/usr/local/bin:/usr/bin:/bin",
-    "UMASK": "0002",
-    "LD_LIBRARY_PATH": "/usr/sqlite330/lib",
-}
+CMD_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+LEGACY_SQLITE_PREFIX = "/usr/sqlite330"
+TOOLSET_ENABLE = "/opt/rh/devtoolset-11/enable"
 
 DEFAULT_PYTHON_VERSION = "3.12"
-DEFAULT_DJANGO_VERSION = "6.0.7"
+DEFAULT_DJANGO_VERSION = "6.0.*"
 DEFAULT_PROJECT_NAME = "myproject"
+DEFAULT_ADMIN_URI = "/admin/"
 PROJECT_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+PYTHON_VERSION_RE = re.compile(r"3\.\d+(?:\.\d+)?")
+DJANGO_VERSION_RE = re.compile(r"\d{1,4}\.\d+(?:\.(?:\*|\d+(?:(?:a|b|rc)\d+)?))?")
 
 # OSVar names that the orchestrator sets when the postgres branch is enabled; fetched via the Opalstack API at install time because Opalstack does not source user OSVars into the installer's process environment.
 DB_ENV_VARS = ("DB_NAME", "DB_USER", "DB_PASS", "DB_HOST", "DB_PORT")
@@ -46,7 +48,6 @@ UWSGI_CONF_TEMPLATE = textwrap.dedent("""\
     [uwsgi]
     master = True
     http-socket = 127.0.0.1:{port}
-    env = LD_LIBRARY_PATH=/usr/sqlite330/lib
     virtualenv = {appdir}/env/
     daemonize = /home/{osuser_name}/logs/apps/{app_name}/uwsgi.log
     pidfile = {appdir}/tmp/uwsgi.pid
@@ -61,8 +62,8 @@ UWSGI_CONF_TEMPLATE = textwrap.dedent("""\
 
 START_SCRIPT_TEMPLATE = textwrap.dedent("""\
     #!/bin/bash
-    export TMPDIR={appdir}/tmp
-    export LD_LIBRARY_PATH=/usr/sqlite330/lib
+    set -e
+    . {appdir}/runtime.env
     mkdir -p {appdir}/tmp
     PIDFILE="{appdir}/tmp/uwsgi.pid"
 
@@ -71,9 +72,7 @@ START_SCRIPT_TEMPLATE = textwrap.dedent("""\
       exit 99
     fi
 
-    {appdir}/env/bin/uwsgi --ini {appdir}/uwsgi.ini
-
-    echo "Started uWSGI for {app_name}."
+    exec {appdir}/env/bin/uwsgi --ini {appdir}/uwsgi.ini
     """)
 
 STOP_SCRIPT_TEMPLATE = textwrap.dedent("""\
@@ -118,22 +117,14 @@ AXES_SETTINGS_BLOCK = textwrap.dedent("""\
     # datetime.timedelta or hours as int; attempts forgotten after this
     AXES_COOLOFF_TIME = 1
     # locks on the username and ip_address
-    AXES_LOCKOUT_PARAMETERS = ['username', 'ip_address']
+    AXES_LOCKOUT_PARAMETERS = [['username', 'ip_address']]
     # successful login clears that user's failure counter
     AXES_RESET_ON_SUCCESS = True
 
     # custom message shown on lockout (default is a plain 429 response)
     AXES_LOCKOUT_TEMPLATE = None          # or 'lockout.html' if you make one
-    AXES_VERBOSE = True
+    AXES_VERBOSE = False
     """)
-
-TRAP_URLS_BLOCK = (
-    "    # decoy admin endpoints (django-admin-trap); relocate the real admin to a\n"
-    "    # secret path first, then uncomment\n"
-    "    # path('admin/', include('django_admin_trap.urls')),\n"
-    "    # path('wp-admin/', include('django_admin_trap.urls')),\n"
-    "    # path('administrator/', include('django_admin_trap.urls')),\n"
-)
 
 README_TEMPLATE = textwrap.dedent("""\
     # Opalstack Django README
@@ -155,6 +146,13 @@ README_TEMPLATE = textwrap.dedent("""\
 
        {appdir}/stop
        {appdir}/start
+
+    4. Enable Let's Encrypt and Encrypt All Traffic on the Opalstack site
+       before signing in. Cookies are marked Secure and require HTTPS.
+
+    5. Create the first administrator over SSH by running:
+
+       {appdir}/env/bin/python {appdir}/{project_name}/manage.py createsuperuser
 
     ## Using your own project
 
@@ -187,42 +185,35 @@ class OpalstackAPITool:
     def __init__(self, host, base_uri, authtoken, user, password):
         self.host = host
         self.base_uri = base_uri
+        self.headers = {"Content-Type": "application/json"}
 
-        # if there is no auth token, then try to log in with provided credentials
         if not authtoken:
-            endpoint = self.base_uri + "/login/"
             payload = json.dumps({"username": user, "password": password})
-            conn = http.client.HTTPSConnection(self.host)
-            conn.request(
-                "POST", endpoint, payload, headers={"Content-type": "application/json"}
-            )
-            result = json.loads(conn.getresponse().read())
-            if not result.get("token"):
-                logging.warning(
-                    "Invalid username or password and no auth token provided, exiting."
-                )
-                sys.exit()
-            else:
-                authtoken = result["token"]
+            authtoken = self.post("/login/", payload).get("token")
+            if not authtoken:
+                raise RuntimeError("Opalstack did not return an API token.")
+        self.headers["Authorization"] = f"Token {authtoken}"
 
-        self.headers = {
-            "Content-type": "application/json",
-            "Authorization": f"Token {authtoken}",
-        }
+    def _request(self, method, endpoint, payload=None):
+        conn = http.client.HTTPSConnection(self.host, timeout=30)
+        try:
+            conn.request(method, self.base_uri + endpoint, payload, headers=self.headers)
+            response = conn.getresponse()
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"Opalstack API {method} {endpoint} returned HTTP {response.status}.")
+            body = response.read()
+        finally:
+            conn.close()
+        result = json.loads(body) if body else None
+        return result
 
     def get(self, endpoint):
-        """GETs an API endpoint"""
-        endpoint = self.base_uri + endpoint
-        conn = http.client.HTTPSConnection(self.host)
-        conn.request("GET", endpoint, headers=self.headers)
-        return json.loads(conn.getresponse().read())
+        result = self._request("GET", endpoint)
+        return result
 
     def post(self, endpoint, payload):
-        """POSTs data to an API endpoint"""
-        endpoint = self.base_uri + endpoint
-        conn = http.client.HTTPSConnection(self.host)
-        conn.request("POST", endpoint, payload, headers=self.headers)
-        return json.loads(conn.getresponse().read())
+        result = self._request("POST", endpoint, payload)
+        return result
 
 
 def create_file(path, contents, writemode="w", perms=0o600):
@@ -233,55 +224,31 @@ def create_file(path, contents, writemode="w", perms=0o600):
     logging.info(f"Created file {path} with permissions {oct(perms)}")
 
 
-def download(url, localfile, writemode="wb", perms=0o600):
-    """save a remote file, perms are passed as octal"""
-    logging.info(f"Downloading {url} as {localfile} with permissions {oct(perms)}")
-    u = urlparse(url)
-    if u.scheme == "http":
-        conn = http.client.HTTPConnection(u.netloc)
-    else:
-        conn = http.client.HTTPSConnection(u.netloc)
-    conn.request("GET", u.path)
-    r = conn.getresponse()
-    with open(localfile, writemode) as f:
-        while True:
-            data = r.read(4096)
-            if data:
-                f.write(data)
-            else:
-                break
-    os.chmod(localfile, perms)
-    logging.info(f"Downloaded {url} as {localfile} with permissions {oct(perms)}")
-
-
-def gen_password(length=20):
-    """makes a random password"""
-    chars = string.ascii_letters + string.digits
-    return "".join(secrets.choice(chars) for i in range(length))
-
-
 def run_command(cmd, env=CMD_ENV):
-    """runs a command, returns output"""
-    logging.info(f"Running: {cmd}")
-    try:
-        result = subprocess.check_output(shlex.split(cmd), env=env)
-    except subprocess.CalledProcessError as e:
-        logging.debug(e.output)
+    """ Runs a command and streams its output to the installer log. """
+    arguments = shlex.split(cmd) if isinstance(cmd, str) else list(map(str, cmd))
+    logging.info("Running: %s", " ".join(map(shlex.quote, arguments)))
+    result = subprocess.run(arguments, env=env, check=True)
     return result
 
 
 def add_cronjob(cronjob):
-    """appends a cron job to the user's crontab"""
-    homedir = os.path.expanduser("~")
-    tmpname = f"{homedir}/.tmp{gen_password()}"
-    tmp = open(tmpname, "w")
-    subprocess.run("crontab -l".split(), stdout=tmp)
-    tmp.write(f"{cronjob}\n")
-    tmp.close()
-    cmd = f"crontab {tmpname}"
-    doit = run_command(cmd)
-    cmd = run_command(f"rm -f {tmpname}")
-    logging.info(f"Added cron job: {cronjob}")
+    """ Appends a job while preserving the existing crontab. """
+    existing = subprocess.run(
+        ["crontab", "-l"], env=dict(CMD_ENV, LC_ALL="C"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if existing.returncode and not (
+        existing.returncode == 1 and b"no crontab for" in existing.stderr
+    ):
+        raise RuntimeError("Could not read the existing crontab.")
+    job = cronjob.encode("utf-8")
+    if job not in existing.stdout.splitlines():
+        with tempfile.NamedTemporaryFile() as handle:
+            handle.write(existing.stdout.rstrip(b"\n") + b"\n" + job + b"\n")
+            handle.flush()
+            run_command(["crontab", handle.name])
+    return None
 
 
 def build_databases_block(engine, name, user, password, host, port):
@@ -428,42 +395,128 @@ def wire_axes_in_settings(settings_path):
         f.write(text)
 
 
-def wire_admin_trap_in_settings(settings_path):
-    """registers django-admin-trap in INSTALLED_APPS"""
-    with open(settings_path, "r", encoding="utf-8") as f:
-        text = f.read()
-    if "django_admin_trap" in text:
-        raise RuntimeError(f"django_admin_trap already referenced in {settings_path}")
-    text = append_to_settings_list(
-        text, "INSTALLED_APPS = [", "django_admin_trap", settings_path
+def django_requirement(version):
+    """ Uses a release series or a specific Django version. """
+    if not DJANGO_VERSION_RE.fullmatch(version):
+        raise ValueError("Use a Django release series such as 6.0.* or a version such as 6.0.10.")
+    result = "Django==" + (version + ".*" if version.count(".") == 1 else version)
+    return result
+
+
+def select_python(version):
+    """ Locates and verifies the requested Python interpreter. """
+    if not PYTHON_VERSION_RE.fullmatch(version):
+        raise ValueError("Use a Python version such as 3.12 or 3.12.10.")
+    series = ".".join(version.split(".")[:2])
+    result = (
+        shutil.which(f"python{version}", path=CMD_ENV["PATH"])
+        or shutil.which(f"python{series}", path=CMD_ENV["PATH"])
     )
-    with open(settings_path, "w", encoding="utf-8") as f:
-        f.write(text)
+    if not result:
+        raise RuntimeError(f"Python {version} is unavailable on this Opalstack server.")
+    actual_version = subprocess.check_output(
+        [result, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
+        env=CMD_ENV,
+    ).decode("utf-8").strip()
+    if actual_version != version and not (
+        version == series and actual_version.startswith(series + ".")
+    ):
+        raise RuntimeError(f"Requested Python {version}, but {result} runs {actual_version}.")
+    logging.info("Selected Python %s at %s.", actual_version, result)
+    return result
 
 
-def wire_admin_trap_in_urls(urls_path):
-    """ensures include is imported and inserts the commented decoy endpoints into urlpatterns"""
-    with open(urls_path, "r", encoding="utf-8") as f:
-        text = f.read()
-    if "django_admin_trap" in text:
-        raise RuntimeError(f"django_admin_trap already referenced in {urls_path}")
-    import_re = re.compile(r"^from django\.urls import (.+)$", re.MULTILINE)
-    import_match = import_re.search(text)
-    if not import_match:
-        raise RuntimeError(f"django.urls import not found in {urls_path}")
-    imported_names = [name.strip() for name in import_match.group(1).split(",")]
-    if "include" not in imported_names:
-        imported_names.append("include")
-        new_import_line = f"from django.urls import {', '.join(sorted(imported_names))}"
-        text = import_re.sub(new_import_line, text, count=1)
-    marker = "urlpatterns = ["
-    start = text.find(marker)
-    if start < 0:
-        raise RuntimeError(f"{marker!r} marker not found in {urls_path}")
-    insert_at = text.find("\n", start) + 1
-    text = text[:insert_at] + TRAP_URLS_BLOCK + text[insert_at:]
-    with open(urls_path, "w", encoding="utf-8") as f:
-        f.write(text)
+def select_sqlite(python, sqlite_prefix):
+    """ Finds a SQLite library that the selected Django version can use. """
+    probe = (
+        "import sqlite3; "
+        "from django.db.backends.sqlite3.base import DatabaseFeatures; "
+        "minimum = DatabaseFeatures.minimum_database_version; "
+        "print('SQLite {} (Django requires {})'.format(sqlite3.sqlite_version, minimum)); "
+        "raise SystemExit(sqlite3.sqlite_version_info < minimum if minimum else False)"
+    )
+    candidates = (sqlite_prefix,) if sqlite_prefix else (None, LEGACY_SQLITE_PREFIX)
+    result = None
+    for prefix in candidates:
+        result = CMD_ENV.copy()
+        if prefix:
+            directory = pathlib.PurePosixPath(prefix)
+            if not directory.is_absolute():
+                raise ValueError("sqlite_prefix must point to an absolute installation directory.")
+            library_path = directory / "lib"
+            if not pathlib.Path(library_path / "libsqlite3.so.0").is_file():
+                if sqlite_prefix:
+                    raise ValueError(f"No libsqlite3.so.0 found in {library_path}.")
+                continue
+            result["LD_LIBRARY_PATH"] = str(library_path)
+            result["PATH"] = f"{directory / 'bin'}:{result['PATH']}"
+        check = subprocess.run(
+            [str(python), "-c", probe], env=result, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        output = check.stdout.decode("utf-8", errors="replace").strip()
+        if check.returncode == 0:
+            logging.info("%s using %s.", output, prefix or "the Python default library")
+            break
+        logging.warning("SQLite check failed for %s. %s", prefix or "the Python default library", output)
+    else:
+        raise RuntimeError(
+            "No compatible SQLite library was found. Supply --sqlite-prefix for a newer "
+            "server-installed library, select a different Python, or use PostgreSQL."
+        )
+    return result
+
+
+def configure_production_settings(settings_path, site_domain):
+    """ Applies production settings and registers the scaffold's built-in extensions. """
+    path = pathlib.Path(settings_path)
+    path.chmod(0o600)
+    text = path.read_text(encoding="utf-8")
+    text, replacements = re.subn(
+        r"(?m)^SECRET_KEY\s*=[^\n]*",
+        lambda match: f"SECRET_KEY = {secrets.token_urlsafe(64)!r}",
+        text,
+    )
+    if replacements != 1:
+        raise RuntimeError(f"Expected one SECRET_KEY assignment in {path}.")
+    header = "INSTALLED_APPS = [\n"
+    if header not in text:
+        raise RuntimeError(f"INSTALLED_APPS not found in {path}.")
+    text = text.replace(header, header + "    'admin_interface',\n    'colorfield',\n", 1)
+    text = append_to_settings_list(text, "INSTALLED_APPS = [", "markdownx", path)
+    settings = {
+        "X_FRAME_OPTIONS": "SAMEORIGIN",
+        "SILENCED_SYSTEM_CHECKS": ["security.W019"],
+        "LOGIN_URL": "admin:login",
+        "SESSION_COOKIE_SECURE": True,
+        "CSRF_COOKIE_SECURE": True,
+        "CSRF_TRUSTED_ORIGINS": [f"https://{site_domain}"] if site_domain else [],
+    }
+    buffer_for_lines = [f"{name} = {value!r}" for name, value in settings.items()]
+    path.write_text(text.rstrip() + "\n\n" + "\n".join(buffer_for_lines) + "\n", encoding="utf-8")
+    return None
+
+
+def normalize_admin_uri(admin_uri):
+    """ Normalizes a URL path for the Django admin. """
+    route = str(admin_uri).strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", route):
+        raise ValueError("admin_uri must be a path with letters, digits, hyphens, or underscores.")
+    result = f"/{route}/"
+    return result
+
+
+def rewrite_admin_route(text, admin_uri):
+    """ Sets the route of the standard Django admin URL pattern. """
+    route = normalize_admin_uri(admin_uri).lstrip("/")
+    result, replacement_count = re.subn(
+        r"""(?m)(^|(?<=\[)|(?<=,))([ \t]*path\(\s*)(['"])[^'"\r\n]*\3"""
+        r"""(\s*,\s*admin\.site\.urls\s*,?\s*\))""",
+        lambda match: f"{match[1]}{match[2]}{route!r}{match[4]}",
+        text,
+    )
+    if replacement_count != 1:
+        raise ValueError("Expected one path(..., admin.site.urls) in the Django project URLconf.")
+    return result
 
 
 def main():
@@ -505,15 +558,14 @@ def main():
     parser.add_argument(
         "--python-version",
         dest="python_version",
-        help="Python version to use for the virtualenv (e.g. 3.12)",
-        default=os.environ.get("PYTHON_VERSION", DEFAULT_PYTHON_VERSION),
+        help="Server Python version for the virtualenv (e.g. 3.12 or 3.12.10)",
     )
     parser.add_argument(
         "--django-version",
         dest="django_version",
-        help="Django version to install (e.g. 6.0.5)",
-        default=os.environ.get("DJANGO_VERSION", DEFAULT_DJANGO_VERSION),
+        help="Django release series or exact version (e.g. 6.0.* or 6.0.10)",
     )
+    parser.add_argument("--sqlite-prefix", help="Prefix of a trusted server-installed SQLite library")
     parser.add_argument(
         "--project-name",
         dest="project_name",
@@ -532,10 +584,14 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s"
     )
-    # go!
+    os.umask(0o077)
     logging.info(f"Started installation of Django app {args.app_name}")
+    api_url = os.environ.get("API_URL", "")
+    api_host = urlparse(api_url if "://" in api_url else f"//{api_url}").hostname
+    if not api_host:
+        raise ValueError("The installer requires the Opalstack API_URL environment variable.")
     api = OpalstackAPITool(
-        API_HOST, API_BASE_URI, args.opal_token, args.opal_user, args.opal_password
+        api_host, API_BASE_URI, args.opal_token, args.opal_user, args.opal_password
     )
     appinfo = api.get(f"/app/read/{args.app_uuid}")
     appdir = f'/home/{appinfo["osuser_name"]}/apps/{appinfo["name"]}'
@@ -548,7 +604,17 @@ def main():
         f'Fetched {len(osvars)} OSVars for osuser {appinfo["osuser_name"]}: {sorted(osvars.keys())}'
     )
 
-    # Override the Django project name from the PROJECT_NAME OSVar when present; the orchestrator sets it for the same reason DB_*/STATIC_* are conveyed via OSVar.
+    app_suffix = appinfo["name"].upper()
+    python_version = (
+        args.python_version or osvars.get(f"PYTHON_VERSION_{app_suffix}")
+        or osvars.get("PYTHON_VERSION") or os.environ.get("PYTHON_VERSION", DEFAULT_PYTHON_VERSION)
+    )
+    django_version = (
+        args.django_version or osvars.get(f"DJANGO_VERSION_{app_suffix}")
+        or osvars.get("DJANGO_VERSION") or os.environ.get("DJANGO_VERSION", DEFAULT_DJANGO_VERSION)
+    )
+    sqlite_prefix = args.sqlite_prefix or osvars.get(f"SQLITE_PREFIX_{app_suffix}") or os.environ.get("SQLITE_PREFIX")
+    admin_uri = normalize_admin_uri(osvars.get(f"ADMIN_URI_{app_suffix}", DEFAULT_ADMIN_URI))
     osvar_project_name = osvars.get("PROJECT_NAME")
     if osvar_project_name:
         if not PROJECT_NAME_RE.match(osvar_project_name) or keyword.iskeyword(
@@ -563,67 +629,72 @@ def main():
             )
         args.project_name = osvar_project_name
 
-    # create tmp dir
-    os.mkdir(f"{appdir}/tmp", 0o700)
-    logging.info(f"Created directory {appdir}/tmp")
-    CMD_ENV["TMPDIR"] = f"{appdir}/tmp"
+    path_to_app = pathlib.Path(appdir)
+    path_to_project = path_to_app / args.project_name
+    path_to_python = path_to_app / "env" / "bin" / "python"
+    path_to_tmp = path_to_app / "tmp"
+    requirement = django_requirement(django_version)
+    python_executable = select_python(python_version)
+    path_to_tmp.mkdir(exist_ok=True)
+    CMD_ENV["TMPDIR"] = str(path_to_tmp)
+    run_command([python_executable, "-m", "venv", path_to_app / "env"])
 
-    # create virtualenv
-    python_executable_path = (
-        run_command(f"which python{args.python_version}").decode("utf-8").strip()
-    )
-    run_command(f"{python_executable_path} -m venv {appdir}/env")
-    logging.info(
-        f"Created virtualenv at {appdir}/env using python{args.python_version}"
-    )
+    using_postgres = all(osvars.get(name) for name in DB_ENV_VARS)
+    if not using_postgres and any(osvars.get(name) for name in DB_ENV_VARS):
+        missing_database_vars = [name for name in DB_ENV_VARS if not osvars.get(name)]
+        raise ValueError(f"Incomplete PostgreSQL configuration. Missing OSVars: {missing_database_vars}.")
+    packages = [requirement, "uWSGI", "django-axes", "django-admin-interface", "django-markdownx"]
+    if using_postgres:
+        packages.append("psycopg[binary]")
+    build_prefix = []
+    if pathlib.Path(TOOLSET_ENABLE).is_file() and shutil.which("scl", path=CMD_ENV["PATH"]):
+        build_prefix = ["scl", "enable", "devtoolset-11", "--"]
+    run_command([*build_prefix, path_to_python, "-m", "pip", "install", "--upgrade", *packages])
+    run_command([path_to_python, "-m", "pip", "check"])
+    run_command([path_to_python, "-m", "django", "--version"])
 
-    # install uwsgi
-    run_command(f"scl enable devtoolset-11 -- {appdir}/env/bin/pip install uwsgi")
-    run_command(f"chmod 700 {appdir}/env/bin/uwsgi")
-    logging.info("Installed latest uWSGI into virtualenv")
-
-    # install django
-    run_command(
-        f"scl enable devtoolset-11 -- {appdir}/env/bin/pip install django=={args.django_version}"
+    runtime_env = (
+        select_sqlite(path_to_python, sqlite_prefix)
+        if sqlite_prefix or not using_postgres
+        else CMD_ENV.copy()
     )
-    logging.info(f"Installed Django {args.django_version} into virtualenv")
+    runtime_lines = ["unset LD_LIBRARY_PATH"]
+    runtime_lines.extend(f"export {name}={shlex.quote(value)}" for name, value in runtime_env.items())
+    create_file(path_to_app / "runtime.env", "\n".join(runtime_lines) + "\n")
 
     # create project dir
-    os.mkdir(f"{appdir}/{args.project_name}", 0o700)
+    path_to_project.mkdir()
     logging.info(f"Created Django project directory {appdir}/{args.project_name}")
 
     # run startproject with dir option
     run_command(
-        f"{appdir}/env/bin/django-admin startproject {args.project_name} {appdir}/{args.project_name}"
+        [path_to_python, "-m", "django", "startproject", args.project_name, path_to_project],
+        env=runtime_env,
     )
     logging.info(f"Populated Django project directory {appdir}/{args.project_name}")
 
     # django config
-    settings_path = f"{appdir}/{args.project_name}/{args.project_name}/settings.py"
+    settings_path = path_to_project / args.project_name / "settings.py"
 
-    # pin ALLOWED_HOSTS to the site's public domain when the SITE_DOMAIN OSVar is
-    # present; falls back to the permissive wildcard only for unorchestrated installs
-    site_domain = osvars.get(SITE_DOMAIN_ENV_VAR)
+    site_domain = osvars.get(SITE_DOMAIN_ENV_VAR) or os.environ.get(SITE_DOMAIN_ENV_VAR)
     if site_domain:
+        site_domain = site_domain.strip().lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", site_domain):
+            raise ValueError("SITE_DOMAIN must be a hostname.")
         allowed_hosts = [site_domain]
     else:
-        allowed_hosts = ["*"]
-        logging.warning(
-            f"OSVar {SITE_DOMAIN_ENV_VAR} not set; ALLOWED_HOSTS falls back to ['*']"
-        )
+        allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
+        logging.warning("SITE_DOMAIN is unset. Only loopback hosts will be accepted.")
     rewrite_allowed_hosts_in_settings(settings_path, allowed_hosts)
     logging.info(f"Wrote ALLOWED_HOSTS = {allowed_hosts!r} into {settings_path}")
 
     # production default: never ship with DEBUG on
     rewrite_debug_in_settings(settings_path, False)
     logging.info(f"Wrote DEBUG = False into {settings_path}")
+    configure_production_settings(settings_path, site_domain)
 
     # optional postgres wiring: when DB_* OSVars are present, install psycopg and rewrite DATABASES
-    if all(osvars.get(k) for k in DB_ENV_VARS):
-        run_command(
-            f"scl enable devtoolset-11 -- {appdir}/env/bin/pip install psycopg[binary]"
-        )
-        logging.info("Installed psycopg[binary] into virtualenv")
+    if using_postgres:
         new_databases = build_databases_block(
             engine=osvars.get("DB_ENGINE", DB_ENGINE_DEFAULT),
             name=osvars["DB_NAME"],
@@ -638,8 +709,9 @@ def main():
         missing_db = [k for k in DB_ENV_VARS if not osvars.get(k)]
         logging.info(f"Skipping postgres wiring; missing OSVars: {missing_db}")
 
-    # optional static-files wiring: when STATIC_* OSVars are present, point Django at the STA app dir and run collectstatic
-    if all(osvars.get(k) for k in STATIC_ENV_VARS):
+    # sets the collection destination before installing the scaffold assets
+    public_static = all(osvars.get(name) for name in STATIC_ENV_VARS)
+    if public_static:
         static_root = osvars["STATIC_ROOT"]
         static_url = osvars["STATIC_URL"]
         rewrite_static_in_settings(settings_path, static_url, static_root)
@@ -647,12 +719,10 @@ def main():
             f"Wrote STATIC_URL={static_url!r} and STATIC_ROOT={static_root!r} into {settings_path}"
         )
         os.makedirs(static_root, exist_ok=True)
-        manage_py = f"{appdir}/{args.project_name}/manage.py"
-        run_command(f"{appdir}/env/bin/python {manage_py} collectstatic --noinput")
-        logging.info(f"Ran collectstatic into {static_root}")
     else:
-        missing_static = [k for k in STATIC_ENV_VARS if not osvars.get(k)]
-        logging.info(f"Skipping static-files wiring; missing OSVars: {missing_static}")
+        static_root = str(path_to_project / "staticfiles")
+        rewrite_static_in_settings(settings_path, "/static/", static_root)
+        logging.info("Collected assets will need an Opalstack static files route.")
 
     # optional media-files wiring: when MEDIA_* OSVars are present, point Django at the media STA app dir
     if all(osvars.get(k) for k in MEDIA_ENV_VARS):
@@ -668,29 +738,31 @@ def main():
         logging.info(f"Skipping media-files wiring; missing OSVars: {missing_media}")
 
     # brute-force protection: install django-axes and wire it into settings.py
-    run_command(
-        f"scl enable devtoolset-11 -- {appdir}/env/bin/pip install django-axes"
-    )
-    logging.info("Installed django-axes into virtualenv")
     wire_axes_in_settings(settings_path)
     logging.info(f"Wired django-axes into {settings_path}")
 
-    # decoy admin: install django-admin-trap (stateless, no migrations) and stage
-    # commented-out trap endpoints in urls.py for manual activation
-    run_command(
-        f"scl enable devtoolset-11 -- {appdir}/env/bin/pip install django-admin-trap"
-    )
-    logging.info("Installed django-admin-trap into virtualenv")
-    wire_admin_trap_in_settings(settings_path)
-    urls_path = f"{appdir}/{args.project_name}/{args.project_name}/urls.py"
-    wire_admin_trap_in_urls(urls_path)
-    logging.info(f"Wired django-admin-trap into {settings_path} and {urls_path}")
+    if admin_uri != DEFAULT_ADMIN_URI:
+        urls_path = path_to_project / args.project_name / "urls.py"
+        urlconf = urls_path.read_text(encoding="utf-8")
+        urls_path.write_text(rewrite_admin_route(urlconf, admin_uri), encoding="utf-8")
 
     # apply initial Django migrations against whichever backend settings.py now points at;
     # runs after the axes wiring so its access-attempt tables are created here too
-    manage_py = f"{appdir}/{args.project_name}/manage.py"
-    run_command(f"{appdir}/env/bin/python {manage_py} migrate --noinput")
-    logging.info("Ran initial Django migrations")
+    manage_command = [path_to_python, path_to_project / "manage.py"]
+    run_command([*manage_command, "migrate", "--noinput"], env=runtime_env)
+    load_theme = (
+        "from admin_interface.models import Theme; "
+        "from django.core.management import call_command\n"
+        "if not Theme.objects.filter(name='Foundation').exists():\n"
+        "    call_command('loaddata', 'admin_interface_theme_foundation.json')"
+    )
+    run_command([*manage_command, "shell", "-c", load_theme], env=runtime_env)
+    previous_umask = os.umask(0o022) if public_static else 0o077
+    try:
+        run_command([*manage_command, "collectstatic", "--noinput"], env=runtime_env)
+    finally:
+        os.umask(previous_umask)
+    run_command([*manage_command, "check", "--deploy"], env=runtime_env)
 
     # uwsgi config
     uwsgi_conf = UWSGI_CONF_TEMPLATE.format(
@@ -700,7 +772,7 @@ def main():
         app_name=appinfo["name"],
         project_name=args.project_name,
     )
-    create_file(f"{appdir}/uwsgi.ini", uwsgi_conf, perms=0o600)
+    create_file(path_to_app / "uwsgi.ini", uwsgi_conf, perms=0o600)
 
     # start script
     start_script = START_SCRIPT_TEMPLATE.format(
@@ -708,26 +780,26 @@ def main():
         osuser_name=appinfo["osuser_name"],
         app_name=appinfo["name"],
     )
-    create_file(f"{appdir}/start", start_script, perms=0o700)
+    create_file(path_to_app / "start", start_script, perms=0o700)
 
     # stop script
     stop_script = STOP_SCRIPT_TEMPLATE.format(
         appdir=appdir,
         osuser_name=appinfo["osuser_name"],
     )
-    create_file(f"{appdir}/stop", stop_script, perms=0o700)
+    create_file(path_to_app / "stop", stop_script, perms=0o700)
 
     # cron
     m = random.randint(0, 9)
     croncmd = f"0{m},1{m},2{m},3{m},4{m},5{m} * * * * {appdir}/start > /dev/null 2>&1"
-    add_cronjob(croncmd)
 
     # make README
     readme = README_TEMPLATE.format(appdir=appdir, project_name=args.project_name)
-    create_file(f"{appdir}/README", readme)
+    create_file(path_to_app / "README", readme)
 
     # start it
-    run_command(f"{appdir}/start")
+    run_command([path_to_app / "start"])
+    add_cronjob(croncmd)
 
     # finished, push a notice with credentials
     payload = json.dumps([{"id": args.app_uuid}])
