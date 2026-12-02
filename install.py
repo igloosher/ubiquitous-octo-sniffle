@@ -1,4 +1,4 @@
-#!/bin/python3
+#! /bin/python3
 
 import argparse
 import sys
@@ -23,8 +23,8 @@ CMD_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
 LEGACY_SQLITE_PREFIX = "/usr/sqlite330"
 TOOLSET_ENABLE = "/opt/rh/devtoolset-11/enable"
 
-DEFAULT_PYTHON_VERSION = "3.12"
-DEFAULT_DJANGO_VERSION = "6.0.*"
+DEFAULT_PYTHON_VERSION = "auto"
+DEFAULT_DJANGO_VERSION = "6.1.*"
 DEFAULT_PROJECT_NAME = "myproject"
 DEFAULT_ADMIN_URI = "/admin/"
 PROJECT_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -398,30 +398,49 @@ def wire_axes_in_settings(settings_path):
 def django_requirement(version):
     """ Uses a release series or a specific Django version. """
     if not DJANGO_VERSION_RE.fullmatch(version):
-        raise ValueError("Use a Django release series such as 6.0.* or a version such as 6.0.10.")
+        raise ValueError("Use a Django release series such as 6.1.* or a version such as 6.1.3.")
     result = "Django==" + (version + ".*" if version.count(".") == 1 else version)
     return result
 
 
-def select_python(version):
+def select_python(version, django_version=DEFAULT_DJANGO_VERSION):
     """ Locates and verifies the requested Python interpreter. """
-    if not PYTHON_VERSION_RE.fullmatch(version):
-        raise ValueError("Use a Python version such as 3.12 or 3.12.10.")
-    series = ".".join(version.split(".")[:2])
-    result = (
-        shutil.which(f"python{version}", path=CMD_ENV["PATH"])
-        or shutil.which(f"python{series}", path=CMD_ENV["PATH"])
-    )
-    if not result:
-        raise RuntimeError(f"Python {version} is unavailable on this Opalstack server.")
+    if version == "auto":
+        django_series, _, django_patch = django_version.rpartition(".")
+        if django_version == "6.1" or django_series == "6.1":
+            candidates = ("3.14", "3.13", "3.12")
+            if django_version == "6.1" or django_patch == "*" or (
+                django_patch.isdigit() and int(django_patch) >= 3
+            ):
+                candidates = ("3.15", *candidates)
+        else:
+            candidates = ("3.12",)
+    elif PYTHON_VERSION_RE.fullmatch(version):
+        candidates = (version,)
+    else:
+        raise ValueError("Use 'auto' or a Python version such as 3.14 or 3.14.1.")
+
+    for candidate in candidates:
+        series = ".".join(candidate.split(".")[:2])
+        result = shutil.which(f"python{candidate}", path=CMD_ENV["PATH"])
+        if result is None and series != candidate:
+            result = shutil.which(f"python{series}", path=CMD_ENV["PATH"])
+        if result:
+            break
+    else:
+        raise RuntimeError(
+            "No requested Python interpreter is available on this Opalstack server. "
+            f"Tried {', '.join(candidates)}."
+        )
+
     actual_version = subprocess.check_output(
         [result, "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
         env=CMD_ENV,
     ).decode("utf-8").strip()
-    if actual_version != version and not (
-        version == series and actual_version.startswith(series + ".")
+    if actual_version != candidate and not (
+        candidate == series and actual_version.startswith(series + ".")
     ):
-        raise RuntimeError(f"Requested Python {version}, but {result} runs {actual_version}.")
+        raise RuntimeError(f"Requested Python {candidate}, but {result} runs {actual_version}.")
     logging.info("Selected Python %s at %s.", actual_version, result)
     return result
 
@@ -558,12 +577,12 @@ def main():
     parser.add_argument(
         "--python-version",
         dest="python_version",
-        help="Server Python version for the virtualenv (e.g. 3.12 or 3.12.10)",
+        help="Server Python for the virtualenv (auto, a series such as 3.14, or an exact version)",
     )
     parser.add_argument(
         "--django-version",
         dest="django_version",
-        help="Django release series or exact version (e.g. 6.0.* or 6.0.10)",
+        help="Django release series or exact version (e.g. 6.1.* or 6.1.3)",
     )
     parser.add_argument("--sqlite-prefix", help="Prefix of a trusted server-installed SQLite library")
     parser.add_argument(
@@ -634,7 +653,7 @@ def main():
     path_to_python = path_to_app / "env" / "bin" / "python"
     path_to_tmp = path_to_app / "tmp"
     requirement = django_requirement(django_version)
-    python_executable = select_python(python_version)
+    python_executable = select_python(python_version, django_version)
     path_to_tmp.mkdir(exist_ok=True)
     CMD_ENV["TMPDIR"] = str(path_to_tmp)
     run_command([python_executable, "-m", "venv", path_to_app / "env"])
