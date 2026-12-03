@@ -24,7 +24,7 @@ LEGACY_SQLITE_PREFIX = "/usr/sqlite330"
 TOOLSET_ENABLE = "/opt/rh/devtoolset-11/enable"
 
 DEFAULT_PYTHON_VERSION = "auto"
-DEFAULT_DJANGO_VERSION = "6.1.*"
+DEFAULT_DJANGO_VERSION = "6.0.*"
 DEFAULT_PROJECT_NAME = "myproject"
 DEFAULT_ADMIN_URI = "/admin/"
 PROJECT_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
