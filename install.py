@@ -23,7 +23,7 @@ CMD_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
 LEGACY_SQLITE_PREFIX = "/usr/sqlite330"
 TOOLSET_ENABLE = "/opt/rh/devtoolset-11/enable"
 
-DEFAULT_PYTHON_VERSION = "auto"
+DEFAULT_PYTHON_VERSION = "3.13"
 DEFAULT_DJANGO_VERSION = "6.0.*"
 DEFAULT_PROJECT_NAME = "myproject"
 DEFAULT_ADMIN_URI = "/admin/"
